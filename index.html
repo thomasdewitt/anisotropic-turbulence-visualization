@@ -1,0 +1,360 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Turbulence</title>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+
+    body {
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      min-height: 100vh;
+      background: #1a1a1a;
+    }
+
+    .container {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .canvas-wrapper {
+      position: relative;
+      width: 500px;
+      height: 500px;
+      border-radius: 4px;
+      overflow: hidden;
+      box-shadow: 0 2px 20px rgba(0, 0, 0, 0.3);
+    }
+
+    canvas {
+      position: absolute;
+      top: 0;
+      left: 0;
+    }
+
+    input[type="range"] {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 500px;
+      height: 4px;
+      background: linear-gradient(to right, #444, #666);
+      border-radius: 2px;
+      outline: none;
+      cursor: pointer;
+    }
+
+    input[type="range"]::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 14px;
+      height: 14px;
+      background: #aaa;
+      border-radius: 50%;
+      cursor: pointer;
+      transition: transform 0.1s;
+    }
+
+    input[type="range"]::-webkit-slider-thumb:hover {
+      transform: scale(1.2);
+    }
+
+    input[type="range"]::-moz-range-thumb {
+      width: 14px;
+      height: 14px;
+      background: #aaa;
+      border-radius: 50%;
+      cursor: pointer;
+      border: none;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="canvas-wrapper">
+      <canvas id="bgCanvas" width="500" height="500"></canvas>
+      <canvas id="particleCanvas" width="500" height="500"></canvas>
+    </div>
+    <input type="range" id="slider" min="0" max="95" value="48">
+  </div>
+
+  <script>
+    const bgCanvas = document.getElementById('bgCanvas');
+    const particleCanvas = document.getElementById('particleCanvas');
+    const bgCtx = bgCanvas.getContext('2d');
+    const ctx = particleCanvas.getContext('2d');
+    const slider = document.getElementById('slider');
+
+    const CANVAS_SIZE = 500;
+    const PARTICLE_COUNT = 800;
+    const TRAIL_LENGTH = 25;
+    const PARTICLE_MIN_LIFE = 80;
+    const PARTICLE_MAX_LIFE = 160;
+    const TARGET_AVG_SPEED = 0.1 * CANVAS_SIZE / 120; // 0.1 image width over avg lifetime (~120 frames)
+    const MIN_SPEED_THRESHOLD = 0.001;
+
+    let data = null;
+    let currentScale = null;
+    let currentU = null;
+    let currentV = null;
+    let gridSize = 128;
+    let particles = [];
+    let maxSpeedGlobal = 0;
+    let speedNormalizer = 1;
+
+    // Magma colormap
+    const magma = [
+      [0.001462, 0.000466, 0.013866],
+      [0.039608, 0.031090, 0.133515],
+      [0.113094, 0.065492, 0.276784],
+      [0.211718, 0.061992, 0.418647],
+      [0.316654, 0.071690, 0.485380],
+      [0.414709, 0.110431, 0.504662],
+      [0.512831, 0.148179, 0.507648],
+      [0.613617, 0.181811, 0.498536],
+      [0.716387, 0.214982, 0.475290],
+      [0.816914, 0.253935, 0.432552],
+      [0.904281, 0.319610, 0.388137],
+      [0.960949, 0.418323, 0.359630],
+      [0.986700, 0.535582, 0.382210],
+      [0.993248, 0.652325, 0.450522],
+      [0.987622, 0.764479, 0.549205],
+      [0.978422, 0.872748, 0.658970],
+      [0.987053, 0.991438, 0.749504]
+    ];
+
+    function getMagmaColor(t) {
+      t = Math.max(0, Math.min(1, t));
+      const idx = t * (magma.length - 1);
+      const i0 = Math.floor(idx);
+      const i1 = Math.min(i0 + 1, magma.length - 1);
+      const f = idx - i0;
+      const c0 = magma[i0];
+      const c1 = magma[i1];
+      const r = Math.round((c0[0] + (c1[0] - c0[0]) * f) * 255);
+      const g = Math.round((c0[1] + (c1[1] - c0[1]) * f) * 255);
+      const b = Math.round((c0[2] + (c1[2] - c0[2]) * f) * 255);
+      return { r, g, b };
+    }
+
+    function createParticle() {
+      // Uniform random distribution
+      const x = Math.random() * CANVAS_SIZE;
+      const y = Math.random() * CANVAS_SIZE;
+
+      return {
+        x: x,
+        y: y,
+        trail: [{x, y}],
+        age: 0,
+        maxAge: PARTICLE_MIN_LIFE + Math.random() * (PARTICLE_MAX_LIFE - PARTICLE_MIN_LIFE)
+      };
+    }
+
+    function initParticles() {
+      particles = [];
+      for (let i = 0; i < PARTICLE_COUNT; i++) {
+        const p = createParticle();
+        p.age = Math.floor(Math.random() * p.maxAge); // Stagger ages
+        particles.push(p);
+      }
+    }
+
+    function sampleVelocity(x, y) {
+      if (!currentU || !currentV) return { u: 0, v: 0 };
+
+      // Map canvas coords to grid coords
+      const gx = (x / CANVAS_SIZE) * gridSize;
+      const gy = (y / CANVAS_SIZE) * gridSize;
+
+      // Bilinear interpolation
+      const x0 = Math.floor(gx);
+      const y0 = Math.floor(gy);
+      const x1 = (x0 + 1) % gridSize;
+      const y1 = (y0 + 1) % gridSize;
+      const fx = gx - x0;
+      const fy = gy - y0;
+
+      const idx00 = (y0 % gridSize) * gridSize + (x0 % gridSize);
+      const idx01 = (y0 % gridSize) * gridSize + x1;
+      const idx10 = y1 * gridSize + (x0 % gridSize);
+      const idx11 = y1 * gridSize + x1;
+
+      const u00 = currentU[idx00], u01 = currentU[idx01];
+      const u10 = currentU[idx10], u11 = currentU[idx11];
+      const v00 = currentV[idx00], v01 = currentV[idx01];
+      const v10 = currentV[idx10], v11 = currentV[idx11];
+
+      const u = (1 - fx) * (1 - fy) * u00 + fx * (1 - fy) * u01 +
+                (1 - fx) * fy * u10 + fx * fy * u11;
+      const v = (1 - fx) * (1 - fy) * v00 + fx * (1 - fy) * v01 +
+                (1 - fx) * fy * v10 + fx * fy * v11;
+
+      return { u, v };
+    }
+
+    function drawBackground() {
+      const imageData = bgCtx.createImageData(CANVAS_SIZE, CANVAS_SIZE);
+      const pixels = imageData.data;
+
+      // Compute speed field and find max/mean
+      maxSpeedGlobal = 0;
+      let sumSpeed = 0;
+      const speeds = new Float32Array(CANVAS_SIZE * CANVAS_SIZE);
+
+      for (let py = 0; py < CANVAS_SIZE; py++) {
+        for (let px = 0; px < CANVAS_SIZE; px++) {
+          const vel = sampleVelocity(px, py);
+          const speed = Math.sqrt(vel.u * vel.u + vel.v * vel.v);
+          speeds[py * CANVAS_SIZE + px] = speed;
+          maxSpeedGlobal = Math.max(maxSpeedGlobal, speed);
+          sumSpeed += speed;
+        }
+      }
+
+      // Normalize so average speed matches target
+      const meanSpeed = sumSpeed / (CANVAS_SIZE * CANVAS_SIZE);
+      speedNormalizer = meanSpeed > 0 ? TARGET_AVG_SPEED / meanSpeed : 1;
+
+      // Draw colored background
+      for (let py = 0; py < CANVAS_SIZE; py++) {
+        for (let px = 0; px < CANVAS_SIZE; px++) {
+          const speed = speeds[py * CANVAS_SIZE + px];
+          const t = maxSpeedGlobal > 0 ? Math.pow(speed / maxSpeedGlobal, 0.5) : 0;
+          const color = getMagmaColor(t);
+          const idx = (py * CANVAS_SIZE + px) * 4;
+          pixels[idx] = color.r;
+          pixels[idx + 1] = color.g;
+          pixels[idx + 2] = color.b;
+          pixels[idx + 3] = 255;
+        }
+      }
+
+      bgCtx.putImageData(imageData, 0, 0);
+    }
+
+    function updateParticles() {
+      for (let p of particles) {
+        const vel = sampleVelocity(p.x, p.y);
+        const speed = Math.sqrt(vel.u * vel.u + vel.v * vel.v);
+
+        // Move particle (normalized so average travels 0.1 image width per lifetime)
+        p.x += vel.u * speedNormalizer;
+        p.y += vel.v * speedNormalizer;
+
+        // Wrap around
+        p.x = ((p.x % CANVAS_SIZE) + CANVAS_SIZE) % CANVAS_SIZE;
+        p.y = ((p.y % CANVAS_SIZE) + CANVAS_SIZE) % CANVAS_SIZE;
+
+        // Add to trail
+        p.trail.push({x: p.x, y: p.y});
+        if (p.trail.length > TRAIL_LENGTH) {
+          p.trail.shift();
+        }
+
+        p.age++;
+
+        // Respawn if too old or in very low velocity region
+        if (p.age > p.maxAge || speed < MIN_SPEED_THRESHOLD) {
+          Object.assign(p, createParticle());
+        }
+      }
+    }
+
+    function drawParticles() {
+      ctx.clearRect(0, 0, CANVAS_SIZE, CANVAS_SIZE);
+
+      for (let p of particles) {
+        if (p.trail.length < 2) continue;
+
+        const vel = sampleVelocity(p.x, p.y);
+        const speed = Math.sqrt(vel.u * vel.u + vel.v * vel.v);
+        if (speed < MIN_SPEED_THRESHOLD) continue;
+
+        // Fade based on age
+        let lifeFade = 1;
+        const fadeIn = 10;
+        const fadeOut = 20;
+        if (p.age < fadeIn) {
+          lifeFade = p.age / fadeIn;
+        } else if (p.age > p.maxAge - fadeOut) {
+          lifeFade = (p.maxAge - p.age) / fadeOut;
+        }
+
+        // Draw trail as line segments with fading opacity
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+
+        for (let i = 1; i < p.trail.length; i++) {
+          const prev = p.trail[i - 1];
+          const curr = p.trail[i];
+
+          // Skip if wrapping (large jump)
+          const dx = curr.x - prev.x;
+          const dy = curr.y - prev.y;
+          if (Math.abs(dx) > CANVAS_SIZE / 2 || Math.abs(dy) > CANVAS_SIZE / 2) continue;
+
+          // Opacity fades along trail
+          const trailFade = i / p.trail.length;
+          const alpha = trailFade * lifeFade * 0.8;
+
+          ctx.strokeStyle = `rgba(255, 255, 255, ${alpha})`;
+          ctx.lineWidth = 1.2;
+          ctx.beginPath();
+          ctx.moveTo(prev.x, prev.y);
+          ctx.lineTo(curr.x, curr.y);
+          ctx.stroke();
+        }
+      }
+    }
+
+    function animate() {
+      updateParticles();
+      drawParticles();
+      requestAnimationFrame(animate);
+    }
+
+    function loadScale(scaleIndex) {
+      if (!data) return;
+      const scale = data.scales[scaleIndex];
+      if (scale === currentScale) return;
+
+      currentScale = scale;
+      const field = data.fields[String(scale)];
+      currentU = field.u;
+      currentV = field.v;
+
+      drawBackground();
+    }
+
+    // Load data and start
+    fetch('velocity_data.json')
+      .then(response => response.json())
+      .then(jsonData => {
+        data = jsonData;
+        gridSize = data.gridSize;
+        slider.max = data.scales.length - 1;
+        slider.value = Math.floor(data.scales.length / 2);
+
+        loadScale(parseInt(slider.value));
+        initParticles();
+        animate();
+      })
+      .catch(err => {
+        console.error('Failed to load velocity data:', err);
+      });
+
+    slider.addEventListener('input', () => {
+      loadScale(parseInt(slider.value));
+    });
+  </script>
+</body>
+</html>
