@@ -26,6 +26,53 @@
       gap: 12px;
     }
 
+    .toggle-container {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      font-size: 13px;
+      color: #888;
+    }
+
+    .toggle-label {
+      transition: color 0.2s;
+    }
+
+    .toggle-label.active {
+      color: #ddd;
+    }
+
+    .toggle {
+      position: relative;
+      width: 44px;
+      height: 22px;
+      background: #444;
+      border-radius: 11px;
+      cursor: pointer;
+      transition: background 0.2s;
+    }
+
+    .toggle::after {
+      content: '';
+      position: absolute;
+      top: 2px;
+      left: 2px;
+      width: 18px;
+      height: 18px;
+      background: #aaa;
+      border-radius: 50%;
+      transition: transform 0.2s;
+    }
+
+    .toggle.active {
+      background: #555;
+    }
+
+    .toggle.active::after {
+      transform: translateX(22px);
+    }
+
     .canvas-wrapper {
       position: relative;
       width: 500px;
@@ -50,6 +97,7 @@
       border-radius: 2px;
       outline: none;
       cursor: pointer;
+      transition: opacity 0.3s;
     }
 
     input[type="range"]::-webkit-slider-thumb {
@@ -79,6 +127,11 @@
 </head>
 <body>
   <div class="container">
+    <div class="toggle-container">
+      <span class="toggle-label" id="labelRaw">Raw</span>
+      <div class="toggle active" id="toggle"></div>
+      <span class="toggle-label active" id="labelFiltered">Filtered</span>
+    </div>
     <div class="canvas-wrapper">
       <canvas id="bgCanvas" width="500" height="500"></canvas>
       <canvas id="particleCanvas" width="500" height="500"></canvas>
@@ -92,23 +145,29 @@
     const bgCtx = bgCanvas.getContext('2d');
     const ctx = particleCanvas.getContext('2d');
     const slider = document.getElementById('slider');
+    const toggle = document.getElementById('toggle');
+    const labelRaw = document.getElementById('labelRaw');
+    const labelFiltered = document.getElementById('labelFiltered');
 
     const CANVAS_SIZE = 500;
+    const CENTER = CANVAS_SIZE / 2;
     const PARTICLE_COUNT = 800;
     const TRAIL_LENGTH = 25;
     const PARTICLE_MIN_LIFE = 80;
     const PARTICLE_MAX_LIFE = 160;
-    const TARGET_AVG_SPEED = 0.1 * CANVAS_SIZE / 120; // 0.1 image width over avg lifetime (~120 frames)
-    const MIN_SPEED_THRESHOLD = 0.001;
+    const TARGET_AVG_SPEED = 0.1 * CANVAS_SIZE / 120;
+    let minSpeedThreshold = 0.001;  // Will be set dynamically to 25th percentile
 
     let data = null;
-    let currentScale = null;
     let currentU = null;
     let currentV = null;
     let gridSize = 128;
     let particles = [];
     let maxSpeedGlobal = 0;
     let speedNormalizer = 1;
+    let isFiltered = true;
+    let currentScaleIndex = 0;
+    let currentScale = 1;
 
     // Magma colormap
     const magma = [
@@ -146,10 +205,8 @@
     }
 
     function createParticle() {
-      // Uniform random distribution
       const x = Math.random() * CANVAS_SIZE;
       const y = Math.random() * CANVAS_SIZE;
-
       return {
         x: x,
         y: y,
@@ -163,19 +220,46 @@
       particles = [];
       for (let i = 0; i < PARTICLE_COUNT; i++) {
         const p = createParticle();
-        p.age = Math.floor(Math.random() * p.maxAge); // Stagger ages
+        p.age = Math.floor(Math.random() * p.maxAge);
         particles.push(p);
+      }
+    }
+
+    function zoomParticles(zoomRatio) {
+      // Zoom particles relative to center
+      // zoomRatio > 1 means zooming out (particles move toward center)
+      // zoomRatio < 1 means zooming in (particles move away from center)
+      for (let p of particles) {
+        // Scale position relative to center
+        p.x = CENTER + (p.x - CENTER) / zoomRatio;
+        p.y = CENTER + (p.y - CENTER) / zoomRatio;
+
+        // Wrap around if out of bounds
+        p.x = ((p.x % CANVAS_SIZE) + CANVAS_SIZE) % CANVAS_SIZE;
+        p.y = ((p.y % CANVAS_SIZE) + CANVAS_SIZE) % CANVAS_SIZE;
+
+        // Scale and filter trail points
+        p.trail = p.trail.map(pt => {
+          let nx = CENTER + (pt.x - CENTER) / zoomRatio;
+          let ny = CENTER + (pt.y - CENTER) / zoomRatio;
+          return { x: nx, y: ny };
+        }).filter(pt =>
+          pt.x >= 0 && pt.x < CANVAS_SIZE && pt.y >= 0 && pt.y < CANVAS_SIZE
+        );
+
+        // Ensure at least current position in trail
+        if (p.trail.length === 0) {
+          p.trail = [{x: p.x, y: p.y}];
+        }
       }
     }
 
     function sampleVelocity(x, y) {
       if (!currentU || !currentV) return { u: 0, v: 0 };
 
-      // Map canvas coords to grid coords
       const gx = (x / CANVAS_SIZE) * gridSize;
       const gy = (y / CANVAS_SIZE) * gridSize;
 
-      // Bilinear interpolation
       const x0 = Math.floor(gx);
       const y0 = Math.floor(gy);
       const x1 = (x0 + 1) % gridSize;
@@ -205,7 +289,6 @@
       const imageData = bgCtx.createImageData(CANVAS_SIZE, CANVAS_SIZE);
       const pixels = imageData.data;
 
-      // Compute speed field and find max/mean
       maxSpeedGlobal = 0;
       let sumSpeed = 0;
       const speeds = new Float32Array(CANVAS_SIZE * CANVAS_SIZE);
@@ -220,15 +303,24 @@
         }
       }
 
-      // Normalize so average speed matches target
       const meanSpeed = sumSpeed / (CANVAS_SIZE * CANVAS_SIZE);
       speedNormalizer = meanSpeed > 0 ? TARGET_AVG_SPEED / meanSpeed : 1;
 
-      // Draw colored background
+      // Compute 25th percentile for particle visibility threshold
+      const sortedSpeeds = Array.from(speeds).sort((a, b) => a - b);
+      const p25Index = Math.floor(sortedSpeeds.length * 0.25);
+      minSpeedThreshold = sortedSpeeds[p25Index];
+
+      // Find min and max speeds for color normalization
+      const minSpeedVisible = sortedSpeeds[0];
+      const maxSpeedVisible = maxSpeedGlobal;
+      const speedRange = maxSpeedVisible - minSpeedVisible;
+
+      // Colors normalized: min visible -> purple, max visible -> white
       for (let py = 0; py < CANVAS_SIZE; py++) {
         for (let px = 0; px < CANVAS_SIZE; px++) {
           const speed = speeds[py * CANVAS_SIZE + px];
-          const t = maxSpeedGlobal > 0 ? Math.pow(speed / maxSpeedGlobal, 0.5) : 0;
+          const t = speedRange > 0 ? Math.pow((speed - minSpeedVisible) / speedRange, 0.5) : 0;
           const color = getMagmaColor(t);
           const idx = (py * CANVAS_SIZE + px) * 4;
           pixels[idx] = color.r;
@@ -246,15 +338,12 @@
         const vel = sampleVelocity(p.x, p.y);
         const speed = Math.sqrt(vel.u * vel.u + vel.v * vel.v);
 
-        // Move particle (normalized so average travels 0.1 image width per lifetime)
         p.x += vel.u * speedNormalizer;
         p.y += vel.v * speedNormalizer;
 
-        // Wrap around
         p.x = ((p.x % CANVAS_SIZE) + CANVAS_SIZE) % CANVAS_SIZE;
         p.y = ((p.y % CANVAS_SIZE) + CANVAS_SIZE) % CANVAS_SIZE;
 
-        // Add to trail
         p.trail.push({x: p.x, y: p.y});
         if (p.trail.length > TRAIL_LENGTH) {
           p.trail.shift();
@@ -262,8 +351,7 @@
 
         p.age++;
 
-        // Respawn if too old or in very low velocity region
-        if (p.age > p.maxAge || speed < MIN_SPEED_THRESHOLD) {
+        if (p.age > p.maxAge || speed < minSpeedThreshold) {
           Object.assign(p, createParticle());
         }
       }
@@ -277,9 +365,8 @@
 
         const vel = sampleVelocity(p.x, p.y);
         const speed = Math.sqrt(vel.u * vel.u + vel.v * vel.v);
-        if (speed < MIN_SPEED_THRESHOLD) continue;
+        if (speed < minSpeedThreshold) continue;
 
-        // Fade based on age
         let lifeFade = 1;
         const fadeIn = 10;
         const fadeOut = 20;
@@ -289,7 +376,6 @@
           lifeFade = (p.maxAge - p.age) / fadeOut;
         }
 
-        // Draw trail as line segments with fading opacity
         ctx.lineCap = 'round';
         ctx.lineJoin = 'round';
 
@@ -297,12 +383,10 @@
           const prev = p.trail[i - 1];
           const curr = p.trail[i];
 
-          // Skip if wrapping (large jump)
           const dx = curr.x - prev.x;
           const dy = curr.y - prev.y;
           if (Math.abs(dx) > CANVAS_SIZE / 2 || Math.abs(dy) > CANVAS_SIZE / 2) continue;
 
-          // Opacity fades along trail
           const trailFade = i / p.trail.length;
           const alpha = trailFade * lifeFade * 0.8;
 
@@ -324,16 +408,38 @@
 
     function loadScale(scaleIndex) {
       if (!data) return;
-      const scale = data.scales[scaleIndex];
-      if (scale === currentScale) return;
 
-      currentScale = scale;
-      const field = data.fields[String(scale)];
+      const newScale = data.scales[scaleIndex];
+      const oldScale = currentScale;
+
+      // Get the appropriate field data
+      const fieldSource = isFiltered ? data.fields : data.raw;
+      const field = fieldSource[String(newScale)];
+
+      if (!field) return;
+
       currentU = field.u;
       currentV = field.v;
 
+      // Zoom particles if scale changed
+      if (oldScale && oldScale !== newScale) {
+        const zoomRatio = newScale / oldScale;
+        zoomParticles(zoomRatio);
+      }
+
+      currentScale = newScale;
+      currentScaleIndex = scaleIndex;
       drawBackground();
     }
+
+    // Toggle handling
+    toggle.addEventListener('click', () => {
+      isFiltered = !isFiltered;
+      toggle.classList.toggle('active', isFiltered);
+      labelFiltered.classList.toggle('active', isFiltered);
+      labelRaw.classList.toggle('active', !isFiltered);
+      loadScale(currentScaleIndex);
+    });
 
     // Load data and start
     fetch('velocity_data.json')
@@ -342,9 +448,10 @@
         data = jsonData;
         gridSize = data.gridSize;
         slider.max = data.scales.length - 1;
-        slider.value = Math.floor(data.scales.length / 2);
+        slider.value = 0;  // Default to large scale (reversed: 0 = largest)
+        currentScaleIndex = data.scales.length - 1 - parseInt(slider.value);
 
-        loadScale(parseInt(slider.value));
+        loadScale(currentScaleIndex);
         initParticles();
         animate();
       })
@@ -353,7 +460,9 @@
       });
 
     slider.addEventListener('input', () => {
-      loadScale(parseInt(slider.value));
+      // Reversed: slider 0 = largest scale, slider max = smallest scale
+      const reversedIndex = data.scales.length - 1 - parseInt(slider.value);
+      loadScale(reversedIndex);
     });
   </script>
 </body>

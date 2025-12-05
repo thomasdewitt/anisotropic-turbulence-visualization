@@ -4,7 +4,7 @@ from scipy.ndimage import zoom
 
 JSON_GRID_SIZE = 128
 NUM_SCALES = 100
-MIN_S = 16
+MIN_S = 512
 
 def bandpass_fft_x(field, S):
     """1D FFT bandpass filter along x-axis."""
@@ -15,8 +15,10 @@ def bandpass_fft_x(field, S):
     window = np.exp(-0.5 * ((freq_x - center_k) / std_k)**2)
     return np.fft.ifft(F * window, axis=1).real
 
-# Load original field
-u_orig = np.load('fif_2d.npy')
+# Load pre-computed u and v fields
+print("Loading u and v fields...")
+u_orig = np.load('u_field.npy')
+v_orig = np.load('v_field.npy')
 array_size = u_orig.shape[0]
 
 # Generate log-spaced S values
@@ -28,31 +30,42 @@ print(f"Processing {len(S_values)} scales...")
 json_data = {
     "scales": S_values.tolist(),
     "gridSize": JSON_GRID_SIZE,
+    "raw": {},
     "fields": {}
 }
+
+center = array_size // 2
 
 for S in S_values:
     print(f"  S={S}...", end=" ")
 
-    # Filter u and compute divergence-free v
-    u = bandpass_fft_x(u_orig, S)
-    du_dx = np.gradient(u, axis=1)
-    du_dx = du_dx - np.mean(du_dx, axis=0)
-    v = -np.cumsum(du_dx, axis=0)
+    # Crop both u and v at center
+    u_crop = u_orig[center-S:center+S, center-S:center+S]
+    v_crop = v_orig[center-S:center+S, center-S:center+S]
 
-    # Extract center 2S x 2S region
-    center = array_size // 2
-    u_crop = u[center-S:center+S, center-S:center+S]
-    v_crop = v[center-S:center+S, center-S:center+S]
+    # RAW: just the cropped fields
+    u_raw = u_crop
+    v_raw = v_crop
+
+    # FILTERED: bandpass filter both u and v along x with same S
+    u_filt = bandpass_fft_x(u_crop, S)
+    v_filt = bandpass_fft_x(v_crop, S)
 
     # Resample to JSON grid size
     zoom_factor = JSON_GRID_SIZE / u_crop.shape[0]
-    u_out = zoom(u_crop, zoom_factor, order=1)
-    v_out = zoom(v_crop, zoom_factor, order=1)
 
+    u_raw_out = zoom(u_raw, zoom_factor, order=1)
+    v_raw_out = zoom(v_raw, zoom_factor, order=1)
+    u_filt_out = zoom(u_filt, zoom_factor, order=1)
+    v_filt_out = zoom(v_filt, zoom_factor, order=1)
+
+    json_data["raw"][str(S)] = {
+        "u": u_raw_out.flatten().tolist(),
+        "v": v_raw_out.flatten().tolist()
+    }
     json_data["fields"][str(S)] = {
-        "u": u_out.flatten().tolist(),
-        "v": v_out.flatten().tolist()
+        "u": u_filt_out.flatten().tolist(),
+        "v": v_filt_out.flatten().tolist()
     }
     print("done")
 
